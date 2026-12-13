@@ -22,6 +22,28 @@ CUSTOM_TRACKS = {
     # },
 }
 
+BOOTLEG_WORDS = (
+    "remix",
+    "flip",
+    "edit",
+    "bootleg",
+    "mashup",
+    "cover",
+    "karaoke",
+    "instrumental",
+    "tribute",
+    "nightcore",
+    "slowed",
+    "reverb",
+    "sped up",
+    "8d",
+    "parody",
+    "live",
+    "acoustic",
+    "lo-fi",
+    "lofi",
+)
+
 
 def http_get_json(url, timeout=20):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
@@ -36,6 +58,10 @@ def is_url(value):
 def is_direct_audio_url(value):
     path = urllib.parse.urlparse(value).path.lower()
     return path.endswith((".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac"))
+
+
+def norm_words(text):
+    return [w for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(w) > 1]
 
 
 def lookup_youtube_oembed(url):
@@ -77,12 +103,14 @@ def search_itunes(query):
         return None
     return {
         "title": display,
+        "artist": artist,
+        "track": title,
         "cover": cover,
         "audio": preview,
     }
 
 
-def search_audius(query):
+def search_audius(query, expected_artist="", expected_track=""):
     try:
         host_data = http_get_json("https://api.audius.co", timeout=10)
         hosts = host_data.get("data") or []
@@ -98,21 +126,36 @@ def search_audius(query):
         tracks = res.get("data") or []
         if not tracks:
             return None
-        q_words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2]
-        for track in tracks[:5]:
+
+        req_lower = (query + " " + expected_track).lower()
+        artist_words = norm_words(expected_artist)
+        title_words = norm_words(expected_track) if expected_track else norm_words(query)
+
+        for track in tracks[:10]:
             if not track.get("is_streamable", True):
                 continue
             title = (track.get("title") or "").strip()
-            user = (track.get("user") or {}).get("name") or ""
-            haystack = (user + " " + title).lower()
-            if q_words and not any(w in haystack for w in q_words):
+            user = ((track.get("user") or {}).get("name") or "").strip()
+            t_lower = title.lower()
+            u_lower = user.lower()
+            combined = u_lower + " " + t_lower
+
+            # Reject remixes, covers, edits, slowed/reverb, and karaoke unless asked for.
+            if any(bw in t_lower and bw not in req_lower for bw in BOOTLEG_WORDS):
                 continue
+
+            # When we know the official artist and title, require both to match.
+            if artist_words and not all(w in combined for w in artist_words):
+                continue
+            if title_words and not all(w in combined for w in title_words):
+                continue
+
             track_id = track.get("id")
             if not track_id:
                 continue
             artwork = track.get("artwork") or {}
             cover = artwork.get("480x480") or artwork.get("150x150") or ""
-            display = (user + " - " + title) if user and user.lower() not in title.lower() else title
+            display = (user + " - " + title) if user and u_lower not in t_lower else title
             return {
                 "title": display,
                 "cover": cover,
@@ -124,7 +167,7 @@ def search_audius(query):
 
 
 def match_custom_track(text):
-    lowered = text.lower()
+    lowered = (text or "").lower()
     for key, entry in CUSTOM_TRACKS.items():
         if key.lower() in lowered and entry.get("audio"):
             return entry
@@ -173,7 +216,9 @@ def resolve_track(raw_query):
         CACHE[q] = result
         return result
 
-    audius_match = search_audius(search_term)
+    exp_artist = itunes_match["artist"] if itunes_match else ""
+    exp_track = itunes_match["track"] if itunes_match else ""
+    audius_match = search_audius(search_term, exp_artist, exp_track)
     if audius_match:
         if itunes_match and itunes_match.get("cover"):
             audius_match["cover"] = itunes_match["cover"]
@@ -184,11 +229,14 @@ def resolve_track(raw_query):
         return audius_match
 
     if itunes_match:
-        if not itunes_match["cover"] and fallback_cover:
-            itunes_match["cover"] = fallback_cover
-        itunes_match["title"] = itunes_match["title"] + " (30s preview)"
-        CACHE[q] = itunes_match
-        return itunes_match
+        cover = itunes_match["cover"] or fallback_cover
+        result = {
+            "title": itunes_match["title"] + " (official 30s preview)",
+            "cover": cover,
+            "audio": itunes_match["audio"],
+        }
+        CACHE[q] = result
+        return result
 
     raise RuntimeError("No catalog match found for: " + (fallback_title or search_term))
 
