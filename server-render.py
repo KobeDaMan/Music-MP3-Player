@@ -1,32 +1,42 @@
 import http.server
 import json
 import os
-import subprocess
 import urllib.parse
 import urllib.request
 
 PORT = int(os.environ.get("PORT", "10000"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-YTDLP_BASE = [
-    "yt-dlp",
-    "--no-playlist",
-    "--no-warnings",
-    "--extractor-args",
-    "youtube:player_client=android,ios,web",
-]
+UA = "Mozilla/5.0 (compatible; HoloWave/1.0)"
 
 
-def run_ytdlp_json(target):
-    cmd = YTDLP_BASE + ["-f", "bestaudio[ext=m4a]/bestaudio/best", "-j", target]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
-        lines = [line.strip() for line in err.splitlines() if line.strip()]
-        short_err = lines[-1] if lines else "yt-dlp returned exit status " + str(proc.returncode)
-        raise RuntimeError(short_err)
-    first_line = proc.stdout.strip().splitlines()[0]
-    return json.loads(first_line)
+def http_get_json(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def search_itunes(query):
+    url = (
+        "https://itunes.apple.com/search?media=music&entity=song&limit=1&term="
+        + urllib.parse.quote(query)
+    )
+    data = http_get_json(url)
+    results = data.get("results") or []
+    if not results:
+        raise RuntimeError("No matching track found for: " + query)
+    item = results[0]
+    artist = item.get("artistName") or ""
+    title = item.get("trackName") or query
+    display = (artist + " - " + title) if artist else title
+    cover = (item.get("artworkUrl100") or "").replace("100x100bb", "300x300bb")
+    preview = item.get("previewUrl") or ""
+    if not preview:
+        raise RuntimeError("Track found, but no playable audio URL was returned")
+    return {
+        "title": display,
+        "cover": cover,
+        "audio": preview,
+    }
 
 
 class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
@@ -66,19 +76,15 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
         if path == "/resolve":
             q = (qs.get("q") or [""])[0].strip()
             if not q:
-                self.send_json(400, {"error": "Enter a song name or URL first"})
+                self.send_json(400, {"error": "Enter a song name first"})
                 return
-            target = q if q.startswith(("http://", "https://")) else "ytsearch1:" + q
             try:
-                info = run_ytdlp_json(target)
-                title = info.get("track") or info.get("title") or q
-                artist = info.get("artist") or info.get("uploader") or info.get("channel") or ""
-                display = (artist + " - " + title) if artist and artist.lower() not in title.lower() else title
-                encoded = urllib.parse.quote(target, safe="")
+                info = search_itunes(q)
+                encoded = urllib.parse.quote(q, safe="")
                 self.send_json(200, {
-                    "title": display,
+                    "title": info["title"],
                     "stream_url": "/stream?q=" + encoded,
-                    "cover_url": "/cover?q=" + encoded if info.get("thumbnail") else "",
+                    "cover_url": "/cover?q=" + encoded if info["cover"] else "",
                 })
             except Exception as exc:
                 print("RESOLVE ERROR:", exc, flush=True)
@@ -91,12 +97,11 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
                 self.send_bytes(400, "text/plain; charset=utf-8", b"Missing q")
                 return
             try:
-                info = run_ytdlp_json(q)
-                thumb = info.get("thumbnail")
-                if not thumb:
-                    self.send_bytes(404, "text/plain; charset=utf-8", b"No thumbnail")
+                info = search_itunes(q)
+                if not info["cover"]:
+                    self.send_bytes(404, "text/plain; charset=utf-8", b"No cover")
                     return
-                req = urllib.request.Request(thumb, headers={"User-Agent": "Mozilla/5.0"})
+                req = urllib.request.Request(info["cover"], headers={"User-Agent": UA})
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     ctype = resp.headers.get("Content-Type", "image/jpeg")
                     self.send_bytes(200, ctype, resp.read())
@@ -111,17 +116,11 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
                 self.send_bytes(400, "text/plain; charset=utf-8", b"Missing q")
                 return
             try:
-                info = run_ytdlp_json(q)
-                media_url = info.get("url")
-                ext = (info.get("ext") or "m4a").lower()
-                ctype = "audio/mpeg" if ext == "mp3" else "audio/mp4"
-                headers = {"User-Agent": "Mozilla/5.0"}
-                for k, v in (info.get("http_headers") or {}).items():
-                    headers[k] = v
-                req = urllib.request.Request(media_url, headers=headers)
+                info = search_itunes(q)
+                req = urllib.request.Request(info["audio"], headers={"User-Agent": UA})
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     self.send_response(200)
-                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Type", resp.headers.get("Content-Type", "audio/mp4"))
                     clen = resp.headers.get("Content-Length")
                     if clen:
                         self.send_header("Content-Length", clen)
