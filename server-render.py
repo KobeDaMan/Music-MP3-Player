@@ -1,17 +1,27 @@
+import base64
 import http.server
 import json
 import os
 import re
-import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
 
 PORT = int(os.environ.get("PORT", "10000"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+UA = "Mozilla/5.0 (compatible; HoloWave/1.0)"
 CACHE = {}
 
+# Configure your self-hosted hifi-api instance via Render Environment Variables
+# (recommended) or edit the defaults below:
+#   HIFI_API_URL   -> e.g. "https://your-hifi-api.example.com" (no trailing slash)
+#   HIFI_API_TOKEN -> optional Bearer token if your proxy requires auth
+#   HIFI_QUALITY   -> "LOW" (best for LG Lucky 512 MB RAM), "HIGH", or "LOSSLESS"
+HIFI_API_URL = os.environ.get("HIFI_API_URL", "").strip().rstrip("/")
+HIFI_API_TOKEN = os.environ.get("HIFI_API_TOKEN", "").strip()
+HIFI_QUALITY = os.environ.get("HIFI_QUALITY", "LOW").strip().upper()
+
+# Optional direct full-length MP3/M4A overrides (lowercase keyword -> details).
 CUSTOM_TRACKS = {
     # "life is a highway": {
     #     "title": "Rascal Flatts - Life Is a Highway",
@@ -19,28 +29,6 @@ CUSTOM_TRACKS = {
     #     "cover": "",
     # },
 }
-
-BOOTLEG_WORDS = (
-    "remix",
-    "flip",
-    "edit",
-    "bootleg",
-    "mashup",
-    "cover",
-    "karaoke",
-    "instrumental",
-    "tribute",
-    "nightcore",
-    "slowed",
-    "reverb",
-    "sped up",
-    "8d",
-    "parody",
-    "live",
-    "acoustic",
-    "lo-fi",
-    "lofi",
-)
 
 
 def http_get_json(url, timeout=20, extra_headers=None):
@@ -52,6 +40,13 @@ def http_get_json(url, timeout=20, extra_headers=None):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def hifi_headers():
+    headers = {"User-Agent": UA}
+    if HIFI_API_TOKEN:
+        headers["Authorization"] = "Bearer " + HIFI_API_TOKEN
+    return headers
+
+
 def is_url(value):
     return value.startswith("http://") or value.startswith("https://")
 
@@ -59,27 +54,6 @@ def is_url(value):
 def is_direct_audio_url(value):
     path = urllib.parse.urlparse(value).path.lower()
     return path.endswith((".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac"))
-
-
-def extract_youtube_id(url):
-    parsed = urllib.parse.urlparse(url)
-    host = (parsed.netloc or "").lower()
-    if "youtu.be" in host:
-        return parsed.path.strip("/").split("/")[0]
-    qs = urllib.parse.parse_qs(parsed.query)
-    if qs.get("v"):
-        return qs["v"][0]
-    parts = [p for p in parsed.path.split("/") if p]
-    for marker in ("shorts", "embed", "live"):
-        if marker in parts:
-            idx = parts.index(marker)
-            if idx + 1 < len(parts):
-                return parts[idx + 1]
-    return ""
-
-
-def norm_words(text):
-    return [w for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(w) > 1]
 
 
 def lookup_youtube_oembed(url):
@@ -102,106 +76,129 @@ def lookup_youtube_oembed(url):
     return search_term, raw_title, author, (data.get("thumbnail_url") or "")
 
 
-def try_youtube_music_ytdlp(query_or_url, video_id=""):
-    target = (
-        "https://music.youtube.com/watch?v=" + video_id
-        if video_id
-        else (query_or_url if is_url(query_or_url) else "ytsearch1:" + query_or_url + " official audio")
-    )
-    cookie_path = os.path.join(BASE_DIR, "cookies.txt")
-    client_sets = [
-        "youtube:player_client=tv_embedded,web_music",
-        "youtube:player_client=mweb,ios",
-        "youtube:player_client=android_vr",
-    ]
-    last_error = ""
-    for client_arg in client_sets:
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--extractor-args",
-            client_arg,
-            "-f",
-            "bestaudio[ext=m4a]/bestaudio/best",
-            "-j",
-            target,
-        ]
-        if os.path.isfile(cookie_path):
-            cmd.extend(["--cookies", cookie_path])
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-            if proc.returncode == 0 and proc.stdout.strip():
-                info = json.loads(proc.stdout.strip().splitlines()[0])
-                media_url = info.get("url") or ""
-                if media_url:
-                    title = info.get("track") or info.get("title") or query_or_url
-                    artist = info.get("artist") or info.get("uploader") or info.get("channel") or ""
-                    artist = artist.replace(" - Topic", "").strip()
-                    display = (artist + " - " + title) if artist and artist.lower() not in title.lower() else title
-                    return {
-                        "title": display,
-                        "cover": info.get("thumbnail") or "",
-                        "audio": media_url,
-                        "headers": info.get("http_headers") or {"User-Agent": UA},
-                    }, ""
-            err_lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
-            if err_lines:
-                last_error = err_lines[-1]
-        except Exception as exc:
-            last_error = str(exc)
-            print("YTMUSIC CLIENT SKIP:", client_arg, exc, flush=True)
-    return None, last_error
+def tidal_cover_url(cover_id, size="320x320"):
+    if not cover_id:
+        return ""
+    if is_url(str(cover_id)):
+        return str(cover_id)
+    slug = str(cover_id).strip().replace("-", "/")
+    return "https://resources.tidal.com/images/" + slug + "/" + size + ".jpg"
 
 
-def search_audius(query):
+def unwrap_data(payload):
+    if isinstance(payload, dict) and isinstance(payload.get("data"), (dict, list)):
+        return payload["data"]
+    return payload
+
+
+def extract_search_items(payload):
+    body = unwrap_data(payload)
+    if isinstance(body, list):
+        return body
+    if isinstance(body, dict):
+        if isinstance(body.get("items"), list):
+            return body["items"]
+        if isinstance(body.get("tracks"), dict) and isinstance(body["tracks"].get("items"), list):
+            return body["tracks"]["items"]
+        if isinstance(body.get("tracks"), list):
+            return body["tracks"]
+    return []
+
+
+def extract_stream_url(track_payload):
+    body = unwrap_data(track_payload)
+    if isinstance(body, list):
+        for entry in body:
+            if isinstance(entry, dict) and entry.get("OriginalTrackUrl"):
+                return entry["OriginalTrackUrl"]
+        for entry in body:
+            if isinstance(entry, dict) and entry.get("manifest"):
+                decoded = decode_tidal_manifest(entry["manifest"])
+                if decoded:
+                    return decoded
+        return ""
+    if isinstance(body, dict):
+        if body.get("OriginalTrackUrl"):
+            return body["OriginalTrackUrl"]
+        if body.get("streamUrl"):
+            return body["streamUrl"]
+        if body.get("url"):
+            return body["url"]
+        if body.get("manifest"):
+            return decode_tidal_manifest(body["manifest"])
+    return ""
+
+
+def decode_tidal_manifest(manifest_b64):
     try:
-        host_data = http_get_json("https://api.audius.co", timeout=10)
-        hosts = host_data.get("data") or []
-        if not hosts:
-            return None
-        api_host = hosts[0].rstrip("/")
-        search_url = (
-            api_host
-            + "/v1/tracks/search?app_name=HoloWave&query="
-            + urllib.parse.quote(query)
-        )
-        res = http_get_json(search_url, timeout=15)
-        tracks = res.get("data") or []
-        if not tracks:
-            return None
-
-        req_lower = query.lower()
-        q_words = norm_words(query)
-
-        for track in tracks[:10]:
-            if not track.get("is_streamable", True):
-                continue
-            title = (track.get("title") or "").strip()
-            user = ((track.get("user") or {}).get("name") or "").strip()
-            t_lower = title.lower()
-            u_lower = user.lower()
-            combined = u_lower + " " + t_lower
-
-            if any(bw in t_lower and bw not in req_lower for bw in BOOTLEG_WORDS):
-                continue
-            if q_words and not all(w in combined for w in q_words):
-                continue
-
-            track_id = track.get("id")
-            if not track_id:
-                continue
-            artwork = track.get("artwork") or {}
-            cover = artwork.get("480x480") or artwork.get("150x150") or ""
-            display = (user + " - " + title) if user and u_lower not in t_lower else title
-            return {
-                "title": display,
-                "cover": cover,
-                "audio": api_host + "/v1/tracks/" + urllib.parse.quote(str(track_id)) + "/stream?app_name=HoloWave",
-            }
+        raw = base64.b64decode(manifest_b64).decode("utf-8", errors="ignore").strip()
+        if raw.startswith("{"):
+            parsed = json.loads(raw)
+            urls = parsed.get("urls") or []
+            if urls:
+                return urls[0]
+        match = re.search(r"https?://[^\s<>"]+", raw)
+        if match:
+            return match.group(0)
     except Exception as exc:
-        print("AUDIUS SEARCH SKIP:", exc, flush=True)
-    return None
+        print("MANIFEST DECODE SKIP:", exc, flush=True)
+    return ""
+
+
+def search_hifi_api(query):
+    if not HIFI_API_URL:
+        raise RuntimeError("Set HIFI_API_URL in Render Environment Variables first")
+
+    search_url = (
+        HIFI_API_URL
+        + "/search/?s="
+        + urllib.parse.quote(query)
+    )
+    search_data = http_get_json(search_url, timeout=20, extra_headers=hifi_headers())
+    items = extract_search_items(search_data)
+    if not items:
+        return None
+
+    item = items[0]
+    track_id = item.get("id")
+    if not track_id:
+        return None
+
+    title = (item.get("title") or query).strip()
+    artist = ""
+    if isinstance(item.get("artist"), dict):
+        artist = (item["artist"].get("name") or "").strip()
+    elif isinstance(item.get("artists"), list) and item["artists"]:
+        first_artist = item["artists"][0]
+        if isinstance(first_artist, dict):
+            artist = (first_artist.get("name") or "").strip()
+        else:
+            artist = str(first_artist).strip()
+
+    cover_id = ""
+    if isinstance(item.get("album"), dict):
+        cover_id = item["album"].get("cover") or ""
+    if not cover_id:
+        cover_id = item.get("cover") or ""
+
+    track_url = (
+        HIFI_API_URL
+        + "/track/?id="
+        + urllib.parse.quote(str(track_id))
+        + "&quality="
+        + urllib.parse.quote(HIFI_QUALITY)
+    )
+    track_data = http_get_json(track_url, timeout=20, extra_headers=hifi_headers())
+    stream_url = extract_stream_url(track_data)
+    if not stream_url:
+        raise RuntimeError("hifi-api returned no direct stream URL for track " + str(track_id))
+
+    display = (artist + " - " + title) if artist and artist.lower() not in title.lower() else title
+    return {
+        "title": display,
+        "cover": tidal_cover_url(cover_id, size="320x320"),
+        "audio": stream_url,
+    }
 
 
 def match_custom_track(text):
@@ -230,9 +227,7 @@ def resolve_track(raw_query):
     search_term = q
     fallback_title = ""
     fallback_cover = ""
-    video_id = ""
     if is_url(q):
-        video_id = extract_youtube_id(q)
         try:
             search_term, yt_title, yt_author, yt_thumb = lookup_youtube_oembed(q)
             fallback_title = (yt_author + " - " + yt_title) if yt_author else yt_title
@@ -240,7 +235,6 @@ def resolve_track(raw_query):
         except Exception as exc:
             print("OEMBED SKIP:", exc, flush=True)
 
-    # 1. Custom full-length track map
     custom = match_custom_track(search_term) or match_custom_track(fallback_title)
     if custom:
         result = {
@@ -251,23 +245,16 @@ def resolve_track(raw_query):
         CACHE[q] = result
         return result
 
-    # 2. Direct YouTube Music extraction first
-    ytm_match, ytm_error = try_youtube_music_ytdlp(search_term, video_id=video_id)
-    if ytm_match:
-        if not ytm_match.get("cover"):
-            ytm_match["cover"] = fallback_cover
-        CACHE[q] = ytm_match
-        return ytm_match
+    match = search_hifi_api(search_term)
+    if not match and fallback_title:
+        match = search_hifi_api(fallback_title.replace(" - Topic", ""))
+    if not match:
+        raise RuntimeError("No hifi-api match found for: " + (fallback_title or search_term))
 
-    # 3. Filtered non-bootleg Audius fallback
-    audius_match = search_audius(search_term)
-    if audius_match:
-        if not audius_match.get("cover"):
-            audius_match["cover"] = fallback_cover
-        CACHE[q] = audius_match
-        return audius_match
-
-    raise RuntimeError(ytm_error or ("No full-length match found for: " + (fallback_title or search_term)))
+    if not match.get("cover") and fallback_cover:
+        match["cover"] = fallback_cover
+    CACHE[q] = match
+    return match
 
 
 class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
@@ -359,8 +346,6 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
             try:
                 info = resolve_track(q)
                 headers = {"User-Agent": UA}
-                for k, v in (info.get("headers") or {}).items():
-                    headers[k] = v
                 req_range = self.headers.get("Range")
                 if req_range:
                     headers["Range"] = req_range
@@ -403,6 +388,14 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print("HoloWave listening on port", PORT, "files:", os.listdir(BASE_DIR), flush=True)
+    print(
+        "HoloWave listening on port",
+        PORT,
+        "hifi_configured:",
+        bool(HIFI_API_URL),
+        "quality:",
+        HIFI_QUALITY,
+        flush=True,
+    )
     server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), HoloWaveHandler)
     server.serve_forever()
