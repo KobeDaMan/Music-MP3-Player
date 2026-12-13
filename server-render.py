@@ -11,6 +11,17 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UA = "Mozilla/5.0 (compatible; HoloWave/1.0)"
 CACHE = {}
 
+# Add your own full-length direct MP3/M4A links here (lowercase keyword -> details).
+# Any search or pasted link matching a keyword plays your full track first,
+# while still grabbing cover art automatically if "cover" is left blank.
+CUSTOM_TRACKS = {
+    # "life is a highway": {
+    #     "title": "Rascal Flatts - Life Is a Highway",
+    #     "audio": "https://example.com/music/life-is-a-highway.mp3",
+    #     "cover": "",
+    # },
+}
+
 
 def http_get_json(url, timeout=20):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
@@ -71,6 +82,55 @@ def search_itunes(query):
     }
 
 
+def search_audius(query):
+    try:
+        host_data = http_get_json("https://api.audius.co", timeout=10)
+        hosts = host_data.get("data") or []
+        if not hosts:
+            return None
+        api_host = hosts[0].rstrip("/")
+        search_url = (
+            api_host
+            + "/v1/tracks/search?app_name=HoloWave&query="
+            + urllib.parse.quote(query)
+        )
+        res = http_get_json(search_url, timeout=15)
+        tracks = res.get("data") or []
+        if not tracks:
+            return None
+        q_words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2]
+        for track in tracks[:5]:
+            if not track.get("is_streamable", True):
+                continue
+            title = (track.get("title") or "").strip()
+            user = (track.get("user") or {}).get("name") or ""
+            haystack = (user + " " + title).lower()
+            if q_words and not any(w in haystack for w in q_words):
+                continue
+            track_id = track.get("id")
+            if not track_id:
+                continue
+            artwork = track.get("artwork") or {}
+            cover = artwork.get("480x480") or artwork.get("150x150") or ""
+            display = (user + " - " + title) if user and user.lower() not in title.lower() else title
+            return {
+                "title": display,
+                "cover": cover,
+                "audio": api_host + "/v1/tracks/" + urllib.parse.quote(str(track_id)) + "/stream?app_name=HoloWave",
+            }
+    except Exception as exc:
+        print("AUDIUS SEARCH SKIP:", exc, flush=True)
+    return None
+
+
+def match_custom_track(text):
+    lowered = text.lower()
+    for key, entry in CUSTOM_TRACKS.items():
+        if key.lower() in lowered and entry.get("audio"):
+            return entry
+    return None
+
+
 def resolve_track(raw_query):
     q = raw_query.strip()
     if q in CACHE:
@@ -97,15 +157,40 @@ def resolve_track(raw_query):
         except Exception as exc:
             raise RuntimeError("Could not read link title: " + str(exc))
 
-    match = search_itunes(search_term)
-    if not match and fallback_title:
-        match = search_itunes(fallback_title.replace(" - Topic", ""))
-    if not match:
-        raise RuntimeError("No catalog match found for: " + (fallback_title or search_term))
-    if not match["cover"] and fallback_cover:
-        match["cover"] = fallback_cover
-    CACHE[q] = match
-    return match
+    itunes_match = search_itunes(search_term)
+    if not itunes_match and fallback_title:
+        itunes_match = search_itunes(fallback_title.replace(" - Topic", ""))
+
+    custom = match_custom_track(search_term) or match_custom_track(fallback_title)
+    if custom:
+        cover = custom.get("cover") or (itunes_match["cover"] if itunes_match else fallback_cover)
+        title = custom.get("title") or (itunes_match["title"] if itunes_match else (fallback_title or search_term))
+        result = {
+            "title": title,
+            "cover": cover,
+            "audio": custom["audio"],
+        }
+        CACHE[q] = result
+        return result
+
+    audius_match = search_audius(search_term)
+    if audius_match:
+        if itunes_match and itunes_match.get("cover"):
+            audius_match["cover"] = itunes_match["cover"]
+            audius_match["title"] = itunes_match["title"]
+        elif not audius_match.get("cover"):
+            audius_match["cover"] = fallback_cover
+        CACHE[q] = audius_match
+        return audius_match
+
+    if itunes_match:
+        if not itunes_match["cover"] and fallback_cover:
+            itunes_match["cover"] = fallback_cover
+        itunes_match["title"] = itunes_match["title"] + " (30s preview)"
+        CACHE[q] = itunes_match
+        return itunes_match
+
+    raise RuntimeError("No catalog match found for: " + (fallback_title or search_term))
 
 
 class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
