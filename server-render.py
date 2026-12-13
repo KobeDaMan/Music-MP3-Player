@@ -1,4 +1,5 @@
 import base64
+import difflib
 import http.server
 import json
 import os
@@ -144,35 +145,112 @@ def decode_tidal_manifest(manifest_b64):
     return ""
 
 
+def spellfix_via_itunes(query):
+    """Uses Apple's public iTunes metadata search solely to fix voice-typing typos."""
+    try:
+        url = (
+            "https://itunes.apple.com/search?media=music&entity=song&limit=3&term="
+            + urllib.parse.quote(query)
+        )
+        data = http_get_json(url, timeout=10)
+        results = data.get("results") or []
+        if not results:
+            return []
+        suggestions = []
+        for entry in results:
+            artist = (entry.get("artistName") or "").strip()
+            track = (entry.get("trackName") or "").strip()
+            if track:
+                combined = (artist + " " + track).strip()
+                if combined not in suggestions:
+                    suggestions.append(combined)
+                if track not in suggestions:
+                    suggestions.append(track)
+        return suggestions
+    except Exception as exc:
+        print("SPELLFIX SKIP:", exc, flush=True)
+        return []
+
+
+def build_candidate_queries(query):
+    candidates = []
+
+    def add(value):
+        cleaned = re.sub(r"\s+", " ", (value or "")).strip(" -|")
+        if cleaned and cleaned.lower() not in [c.lower() for c in candidates]:
+            candidates.append(cleaned)
+
+    add(query)
+    # Normalize common voice-dictation spelling variants (e.g., riding -> ridin').
+    no_apostrophe = query.replace("'", "").replace("\u2019", "")
+    add(no_apostrophe)
+    ing_variant = re.sub(r"\b([a-zA-Z]{3,})ing\b", r"\1in", no_apostrophe)
+    add(ing_variant)
+    for suggestion in spellfix_via_itunes(query):
+        add(suggestion)
+    return candidates
+
+
+def item_artist_name(item):
+    if isinstance(item.get("artist"), dict):
+        return (item["artist"].get("name") or "").strip()
+    if isinstance(item.get("artists"), list) and item["artists"]:
+        first_artist = item["artists"][0]
+        if isinstance(first_artist, dict):
+            return (first_artist.get("name") or "").strip()
+        return str(first_artist).strip()
+    return ""
+
+
+def pick_best_item(items, target_query):
+    target = target_query.lower()
+    best_item = items[0]
+    best_score = -1.0
+    for item in items[:10]:
+        if not item.get("id"):
+            continue
+        title = (item.get("title") or "").strip().lower()
+        artist = item_artist_name(item).lower()
+        combo = (artist + " " + title).strip()
+        score = max(
+            difflib.SequenceMatcher(None, target, title).ratio(),
+            difflib.SequenceMatcher(None, target, combo).ratio(),
+        )
+        if score > best_score:
+            best_score = score
+            best_item = item
+    return best_item
+
+
 def search_hifi_api(query):
     if not HIFI_API_URL:
         raise RuntimeError("Set HIFI_API_URL in Render Environment Variables first")
 
-    search_url = (
-        HIFI_API_URL
-        + "/search/?s="
-        + urllib.parse.quote(query)
-    )
-    search_data = http_get_json(search_url, timeout=20, extra_headers=hifi_headers())
-    items = extract_search_items(search_data)
+    items = []
+    matched_term = query
+    for candidate in build_candidate_queries(query):
+        search_url = (
+            HIFI_API_URL
+            + "/search/?s="
+            + urllib.parse.quote(candidate)
+        )
+        search_data = http_get_json(search_url, timeout=20, extra_headers=hifi_headers())
+        found = extract_search_items(search_data)
+        if found:
+            items = found
+            matched_term = candidate
+            break
+
     if not items:
         return None
 
-    item = items[0]
+    item = pick_best_item(items, matched_term)
     track_id = item.get("id")
     if not track_id:
         return None
 
     title = (item.get("title") or query).strip()
-    artist = ""
-    if isinstance(item.get("artist"), dict):
-        artist = (item["artist"].get("name") or "").strip()
-    elif isinstance(item.get("artists"), list) and item["artists"]:
-        first_artist = item["artists"][0]
-        if isinstance(first_artist, dict):
-            artist = (first_artist.get("name") or "").strip()
-        else:
-            artist = str(first_artist).strip()
+    artist = item_artist_name(item)
 
     cover_id = ""
     if isinstance(item.get("album"), dict):
