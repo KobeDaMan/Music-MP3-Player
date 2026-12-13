@@ -12,7 +12,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 CACHE = {}
 
-# Optional direct full-length MP3/M4A overrides (lowercase keyword -> details).
 CUSTOM_TRACKS = {
     # "life is a highway": {
     #     "title": "Rascal Flatts - Life Is a Highway",
@@ -103,42 +102,19 @@ def lookup_youtube_oembed(url):
     return search_term, raw_title, author, (data.get("thumbnail_url") or "")
 
 
-def search_itunes(query):
-    url = (
-        "https://itunes.apple.com/search?media=music&entity=song&limit=1&term="
-        + urllib.parse.quote(query)
-    )
-    data = http_get_json(url)
-    results = data.get("results") or []
-    if not results:
-        return None
-    item = results[0]
-    artist = (item.get("artistName") or "").strip()
-    title = (item.get("trackName") or query).strip()
-    display = (artist + " - " + title) if artist else title
-    cover = (item.get("artworkUrl100") or "").replace("100x100bb", "300x300bb")
-    preview = item.get("previewUrl") or ""
-    if not preview:
-        return None
-    return {
-        "title": display,
-        "artist": artist,
-        "track": title,
-        "cover": cover,
-        "audio": preview,
-    }
-
-
 def try_youtube_music_ytdlp(query_or_url, video_id=""):
-    target = query_or_url if is_url(query_or_url) else ("ytsearch1:" + query_or_url + " official audio")
-    if video_id:
-        target = "https://music.youtube.com/watch?v=" + video_id
+    target = (
+        "https://music.youtube.com/watch?v=" + video_id
+        if video_id
+        else (query_or_url if is_url(query_or_url) else "ytsearch1:" + query_or_url + " official audio")
+    )
     cookie_path = os.path.join(BASE_DIR, "cookies.txt")
     client_sets = [
         "youtube:player_client=tv_embedded,web_music",
         "youtube:player_client=mweb,ios",
         "youtube:player_client=android_vr",
     ]
+    last_error = ""
     for client_arg in client_sets:
         cmd = [
             "yt-dlp",
@@ -168,13 +144,17 @@ def try_youtube_music_ytdlp(query_or_url, video_id=""):
                         "cover": info.get("thumbnail") or "",
                         "audio": media_url,
                         "headers": info.get("http_headers") or {"User-Agent": UA},
-                    }
+                    }, ""
+            err_lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+            if err_lines:
+                last_error = err_lines[-1]
         except Exception as exc:
+            last_error = str(exc)
             print("YTMUSIC CLIENT SKIP:", client_arg, exc, flush=True)
-    return None
+    return None, last_error
 
 
-def search_audius(query, expected_artist="", expected_track=""):
+def search_audius(query):
     try:
         host_data = http_get_json("https://api.audius.co", timeout=10)
         hosts = host_data.get("data") or []
@@ -191,9 +171,8 @@ def search_audius(query, expected_artist="", expected_track=""):
         if not tracks:
             return None
 
-        req_lower = (query + " " + expected_track).lower()
-        artist_words = norm_words(expected_artist)
-        title_words = norm_words(expected_track) if expected_track else norm_words(query)
+        req_lower = query.lower()
+        q_words = norm_words(query)
 
         for track in tracks[:10]:
             if not track.get("is_streamable", True):
@@ -206,9 +185,7 @@ def search_audius(query, expected_artist="", expected_track=""):
 
             if any(bw in t_lower and bw not in req_lower for bw in BOOTLEG_WORDS):
                 continue
-            if artist_words and not all(w in combined for w in artist_words):
-                continue
-            if title_words and not all(w in combined for w in title_words):
+            if q_words and not all(w in combined for w in q_words):
                 continue
 
             track_id = track.get("id")
@@ -261,62 +238,36 @@ def resolve_track(raw_query):
             fallback_title = (yt_author + " - " + yt_title) if yt_author else yt_title
             fallback_cover = yt_thumb
         except Exception as exc:
-            raise RuntimeError("Could not read link title: " + str(exc))
-
-    itunes_match = search_itunes(search_term)
-    if not itunes_match and fallback_title:
-        itunes_match = search_itunes(fallback_title.replace(" - Topic", ""))
+            print("OEMBED SKIP:", exc, flush=True)
 
     # 1. Custom full-length track map
     custom = match_custom_track(search_term) or match_custom_track(fallback_title)
     if custom:
-        cover = custom.get("cover") or (itunes_match["cover"] if itunes_match else fallback_cover)
-        title = custom.get("title") or (itunes_match["title"] if itunes_match else (fallback_title or search_term))
         result = {
-            "title": title,
-            "cover": cover,
+            "title": custom.get("title") or fallback_title or search_term,
+            "cover": custom.get("cover") or fallback_cover,
             "audio": custom["audio"],
         }
         CACHE[q] = result
         return result
 
-    # 2. Direct YouTube Music extraction (uses cookies.txt if present + alternate clients)
-    yt_query = itunes_match["title"] if itunes_match else search_term
-    ytm_match = try_youtube_music_ytdlp(yt_query, video_id=video_id)
+    # 2. Direct YouTube Music extraction first
+    ytm_match, ytm_error = try_youtube_music_ytdlp(search_term, video_id=video_id)
     if ytm_match:
-        if itunes_match and itunes_match.get("cover"):
-            ytm_match["cover"] = itunes_match["cover"]
-            ytm_match["title"] = itunes_match["title"]
-        elif not ytm_match.get("cover"):
+        if not ytm_match.get("cover"):
             ytm_match["cover"] = fallback_cover
         CACHE[q] = ytm_match
         return ytm_match
 
-    # 3. Strict non-bootleg Audius match
-    exp_artist = itunes_match["artist"] if itunes_match else ""
-    exp_track = itunes_match["track"] if itunes_match else ""
-    audius_match = search_audius(search_term, exp_artist, exp_track)
+    # 3. Filtered non-bootleg Audius fallback
+    audius_match = search_audius(search_term)
     if audius_match:
-        if itunes_match and itunes_match.get("cover"):
-            audius_match["cover"] = itunes_match["cover"]
-            audius_match["title"] = itunes_match["title"]
-        elif not audius_match.get("cover"):
+        if not audius_match.get("cover"):
             audius_match["cover"] = fallback_cover
         CACHE[q] = audius_match
         return audius_match
 
-    # 4. Official studio 30s preview fallback
-    if itunes_match:
-        cover = itunes_match["cover"] or fallback_cover
-        result = {
-            "title": itunes_match["title"] + " (official 30s preview)",
-            "cover": cover,
-            "audio": itunes_match["audio"],
-        }
-        CACHE[q] = result
-        return result
-
-    raise RuntimeError("No catalog match found for: " + (fallback_title or search_term))
+    raise RuntimeError(ytm_error or ("No full-length match found for: " + (fallback_title or search_term)))
 
 
 class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
