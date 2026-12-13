@@ -2,12 +2,14 @@ import http.server
 import json
 import os
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 
 PORT = int(os.environ.get("PORT", "10000"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UA = "Mozilla/5.0 (compatible; HoloWave/1.0)"
+CACHE = {}
 
 
 def http_get_json(url, timeout=20):
@@ -34,7 +36,7 @@ def lookup_youtube_oembed(url):
     raw_title = (data.get("title") or "").strip()
     author = (data.get("author_name") or "").strip()
     cleaned = re.sub(
-        r"\s*[\(\[]?(official\s*(music\s*)?video|official\s*audio|lyrics?|lyric\s*video|hd|4k)[\)\]]?",
+        r"\s*[\(\[]?(official\s*(music\s*)?video|official\s*audio|lyrics?|lyric\s*video|hd|4k|remastered)[\)\]]?",
         "",
         raw_title,
         flags=re.IGNORECASE,
@@ -71,13 +73,18 @@ def search_itunes(query):
 
 def resolve_track(raw_query):
     q = raw_query.strip()
+    if q in CACHE:
+        return CACHE[q]
+
     if is_url(q) and is_direct_audio_url(q):
         name = os.path.basename(urllib.parse.urlparse(q).path) or q
-        return {
+        result = {
             "title": urllib.parse.unquote(name),
             "cover": "",
             "audio": q,
         }
+        CACHE[q] = result
+        return result
 
     search_term = q
     fallback_title = ""
@@ -97,6 +104,7 @@ def resolve_track(raw_query):
         raise RuntimeError("No catalog match found for: " + (fallback_title or search_term))
     if not match["cover"] and fallback_cover:
         match["cover"] = fallback_cover
+    CACHE[q] = match
     return match
 
 
@@ -142,12 +150,20 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
             try:
                 info = resolve_track(q)
                 encoded = urllib.parse.quote(q, safe="")
+                stream_path = "/stream?q=" + encoded
+                cover_path = "/cover?q=" + encoded if info["cover"] else ""
                 self.send_json(200, {
                     "title": info["title"],
                     "display": info["title"],
-                    "stream_url": "/stream?q=" + encoded,
-                    "audio_url": "/stream?q=" + encoded,
-                    "cover_url": "/cover?q=" + encoded if info["cover"] else "",
+                    "stream": stream_path,
+                    "stream_url": stream_path,
+                    "audio": stream_path,
+                    "audio_url": stream_path,
+                    "url": stream_path,
+                    "cover": cover_path,
+                    "cover_url": cover_path,
+                    "artwork": cover_path,
+                    "thumbnail": cover_path,
                 })
             except Exception as exc:
                 print("RESOLVE ERROR:", exc, flush=True)
@@ -180,14 +196,32 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
                 return
             try:
                 info = resolve_track(q)
-                req = urllib.request.Request(info["audio"], headers={"User-Agent": UA})
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                headers = {"User-Agent": UA}
+                req_range = self.headers.get("Range")
+                if req_range:
+                    headers["Range"] = req_range
+                req = urllib.request.Request(info["audio"], headers=headers)
+                try:
+                    resp = urllib.request.urlopen(req, timeout=30)
+                    status_code = resp.getcode()
+                except urllib.error.HTTPError as http_err:
+                    if http_err.code == 206:
+                        resp = http_err
+                        status_code = 206
+                    else:
+                        raise
+                with resp:
                     ctype = resp.headers.get("Content-Type", "audio/mp4")
-                    self.send_response(200)
+                    self.send_response(status_code)
                     self.send_header("Content-Type", ctype)
+                    self.send_header("Accept-Ranges", "bytes")
                     clen = resp.headers.get("Content-Length")
                     if clen:
                         self.send_header("Content-Length", clen)
+                    crange = resp.headers.get("Content-Range")
+                    if crange:
+                        self.send_header("Content-Range", crange)
+                    self.send_header("Access-Control-Allow-Origin", "*")
                     self.send_header("Connection", "close")
                     self.end_headers()
                     if self.command != "HEAD":
