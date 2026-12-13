@@ -1,6 +1,7 @@
 import http.server
 import json
 import os
+import re
 import urllib.parse
 import urllib.request
 
@@ -15,6 +16,35 @@ def http_get_json(url, timeout=20):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def is_url(value):
+    return value.startswith("http://") or value.startswith("https://")
+
+
+def is_direct_audio_url(value):
+    path = urllib.parse.urlparse(value).path.lower()
+    return path.endswith((".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac"))
+
+
+def lookup_youtube_oembed(url):
+    oembed_url = (
+        "https://www.youtube.com/oembed?format=json&url="
+        + urllib.parse.quote(url, safe="")
+    )
+    data = http_get_json(oembed_url, timeout=15)
+    raw_title = (data.get("title") or "").strip()
+    author = (data.get("author_name") or "").strip()
+    cleaned = re.sub(
+        r"\s*[\(\[]?(official\s*(music\s*)?video|official\s*audio|lyrics?|lyric\s*video|hd|4k)[\)\]]?",
+        "",
+        raw_title,
+        flags=re.IGNORECASE,
+    ).strip(" -|")
+    search_term = cleaned or raw_title
+    if author and author.lower() not in search_term.lower():
+        search_term = author.replace(" - Topic", "").strip() + " " + search_term
+    return search_term, raw_title, author, (data.get("thumbnail_url") or "")
+
+
 def search_itunes(query):
     url = (
         "https://itunes.apple.com/search?media=music&entity=song&limit=1&term="
@@ -23,20 +53,51 @@ def search_itunes(query):
     data = http_get_json(url)
     results = data.get("results") or []
     if not results:
-        raise RuntimeError("No matching track found for: " + query)
+        return None
     item = results[0]
-    artist = item.get("artistName") or ""
-    title = item.get("trackName") or query
+    artist = (item.get("artistName") or "").strip()
+    title = (item.get("trackName") or query).strip()
     display = (artist + " - " + title) if artist else title
     cover = (item.get("artworkUrl100") or "").replace("100x100bb", "300x300bb")
     preview = item.get("previewUrl") or ""
     if not preview:
-        raise RuntimeError("Track found, but no playable audio URL was returned")
+        return None
     return {
         "title": display,
         "cover": cover,
         "audio": preview,
     }
+
+
+def resolve_track(raw_query):
+    q = raw_query.strip()
+    if is_url(q) and is_direct_audio_url(q):
+        name = os.path.basename(urllib.parse.urlparse(q).path) or q
+        return {
+            "title": urllib.parse.unquote(name),
+            "cover": "",
+            "audio": q,
+        }
+
+    search_term = q
+    fallback_title = ""
+    fallback_cover = ""
+    if is_url(q):
+        try:
+            search_term, yt_title, yt_author, yt_thumb = lookup_youtube_oembed(q)
+            fallback_title = (yt_author + " - " + yt_title) if yt_author else yt_title
+            fallback_cover = yt_thumb
+        except Exception as exc:
+            raise RuntimeError("Could not read link title: " + str(exc))
+
+    match = search_itunes(search_term)
+    if not match and fallback_title:
+        match = search_itunes(fallback_title.replace(" - Topic", ""))
+    if not match:
+        raise RuntimeError("No catalog match found for: " + (fallback_title or search_term))
+    if not match["cover"] and fallback_cover:
+        match["cover"] = fallback_cover
+    return match
 
 
 class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
@@ -76,14 +137,16 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
         if path == "/resolve":
             q = (qs.get("q") or [""])[0].strip()
             if not q:
-                self.send_json(400, {"error": "Enter a song name first"})
+                self.send_json(400, {"error": "Enter a song name or URL first"})
                 return
             try:
-                info = search_itunes(q)
+                info = resolve_track(q)
                 encoded = urllib.parse.quote(q, safe="")
                 self.send_json(200, {
                     "title": info["title"],
+                    "display": info["title"],
                     "stream_url": "/stream?q=" + encoded,
+                    "audio_url": "/stream?q=" + encoded,
                     "cover_url": "/cover?q=" + encoded if info["cover"] else "",
                 })
             except Exception as exc:
@@ -97,7 +160,7 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
                 self.send_bytes(400, "text/plain; charset=utf-8", b"Missing q")
                 return
             try:
-                info = search_itunes(q)
+                info = resolve_track(q)
                 if not info["cover"]:
                     self.send_bytes(404, "text/plain; charset=utf-8", b"No cover")
                     return
@@ -116,11 +179,12 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
                 self.send_bytes(400, "text/plain; charset=utf-8", b"Missing q")
                 return
             try:
-                info = search_itunes(q)
+                info = resolve_track(q)
                 req = urllib.request.Request(info["audio"], headers={"User-Agent": UA})
                 with urllib.request.urlopen(req, timeout=30) as resp:
+                    ctype = resp.headers.get("Content-Type", "audio/mp4")
                     self.send_response(200)
-                    self.send_header("Content-Type", resp.headers.get("Content-Type", "audio/mp4"))
+                    self.send_header("Content-Type", ctype)
                     clen = resp.headers.get("Content-Length")
                     if clen:
                         self.send_header("Content-Length", clen)
