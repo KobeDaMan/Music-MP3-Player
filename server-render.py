@@ -2,18 +2,17 @@ import http.server
 import json
 import os
 import re
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
 
 PORT = int(os.environ.get("PORT", "10000"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-UA = "Mozilla/5.0 (compatible; HoloWave/1.0)"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 CACHE = {}
 
-# Add your own full-length direct MP3/M4A links here (lowercase keyword -> details).
-# Any search or pasted link matching a keyword plays your full track first,
-# while still grabbing cover art automatically if "cover" is left blank.
+# Optional direct full-length MP3/M4A overrides (lowercase keyword -> details).
 CUSTOM_TRACKS = {
     # "life is a highway": {
     #     "title": "Rascal Flatts - Life Is a Highway",
@@ -45,8 +44,11 @@ BOOTLEG_WORDS = (
 )
 
 
-def http_get_json(url, timeout=20):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+def http_get_json(url, timeout=20, extra_headers=None):
+    headers = {"User-Agent": UA}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -58,6 +60,23 @@ def is_url(value):
 def is_direct_audio_url(value):
     path = urllib.parse.urlparse(value).path.lower()
     return path.endswith((".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac"))
+
+
+def extract_youtube_id(url):
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.netloc or "").lower()
+    if "youtu.be" in host:
+        return parsed.path.strip("/").split("/")[0]
+    qs = urllib.parse.parse_qs(parsed.query)
+    if qs.get("v"):
+        return qs["v"][0]
+    parts = [p for p in parsed.path.split("/") if p]
+    for marker in ("shorts", "embed", "live"):
+        if marker in parts:
+            idx = parts.index(marker)
+            if idx + 1 < len(parts):
+                return parts[idx + 1]
+    return ""
 
 
 def norm_words(text):
@@ -110,6 +129,51 @@ def search_itunes(query):
     }
 
 
+def try_youtube_music_ytdlp(query_or_url, video_id=""):
+    target = query_or_url if is_url(query_or_url) else ("ytsearch1:" + query_or_url + " official audio")
+    if video_id:
+        target = "https://music.youtube.com/watch?v=" + video_id
+    cookie_path = os.path.join(BASE_DIR, "cookies.txt")
+    client_sets = [
+        "youtube:player_client=tv_embedded,web_music",
+        "youtube:player_client=mweb,ios",
+        "youtube:player_client=android_vr",
+    ]
+    for client_arg in client_sets:
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "--extractor-args",
+            client_arg,
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio/best",
+            "-j",
+            target,
+        ]
+        if os.path.isfile(cookie_path):
+            cmd.extend(["--cookies", cookie_path])
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            if proc.returncode == 0 and proc.stdout.strip():
+                info = json.loads(proc.stdout.strip().splitlines()[0])
+                media_url = info.get("url") or ""
+                if media_url:
+                    title = info.get("track") or info.get("title") or query_or_url
+                    artist = info.get("artist") or info.get("uploader") or info.get("channel") or ""
+                    artist = artist.replace(" - Topic", "").strip()
+                    display = (artist + " - " + title) if artist and artist.lower() not in title.lower() else title
+                    return {
+                        "title": display,
+                        "cover": info.get("thumbnail") or "",
+                        "audio": media_url,
+                        "headers": info.get("http_headers") or {"User-Agent": UA},
+                    }
+        except Exception as exc:
+            print("YTMUSIC CLIENT SKIP:", client_arg, exc, flush=True)
+    return None
+
+
 def search_audius(query, expected_artist="", expected_track=""):
     try:
         host_data = http_get_json("https://api.audius.co", timeout=10)
@@ -140,11 +204,8 @@ def search_audius(query, expected_artist="", expected_track=""):
             u_lower = user.lower()
             combined = u_lower + " " + t_lower
 
-            # Reject remixes, covers, edits, slowed/reverb, and karaoke unless asked for.
             if any(bw in t_lower and bw not in req_lower for bw in BOOTLEG_WORDS):
                 continue
-
-            # When we know the official artist and title, require both to match.
             if artist_words and not all(w in combined for w in artist_words):
                 continue
             if title_words and not all(w in combined for w in title_words):
@@ -192,7 +253,9 @@ def resolve_track(raw_query):
     search_term = q
     fallback_title = ""
     fallback_cover = ""
+    video_id = ""
     if is_url(q):
+        video_id = extract_youtube_id(q)
         try:
             search_term, yt_title, yt_author, yt_thumb = lookup_youtube_oembed(q)
             fallback_title = (yt_author + " - " + yt_title) if yt_author else yt_title
@@ -204,6 +267,7 @@ def resolve_track(raw_query):
     if not itunes_match and fallback_title:
         itunes_match = search_itunes(fallback_title.replace(" - Topic", ""))
 
+    # 1. Custom full-length track map
     custom = match_custom_track(search_term) or match_custom_track(fallback_title)
     if custom:
         cover = custom.get("cover") or (itunes_match["cover"] if itunes_match else fallback_cover)
@@ -216,6 +280,19 @@ def resolve_track(raw_query):
         CACHE[q] = result
         return result
 
+    # 2. Direct YouTube Music extraction (uses cookies.txt if present + alternate clients)
+    yt_query = itunes_match["title"] if itunes_match else search_term
+    ytm_match = try_youtube_music_ytdlp(yt_query, video_id=video_id)
+    if ytm_match:
+        if itunes_match and itunes_match.get("cover"):
+            ytm_match["cover"] = itunes_match["cover"]
+            ytm_match["title"] = itunes_match["title"]
+        elif not ytm_match.get("cover"):
+            ytm_match["cover"] = fallback_cover
+        CACHE[q] = ytm_match
+        return ytm_match
+
+    # 3. Strict non-bootleg Audius match
     exp_artist = itunes_match["artist"] if itunes_match else ""
     exp_track = itunes_match["track"] if itunes_match else ""
     audius_match = search_audius(search_term, exp_artist, exp_track)
@@ -228,6 +305,7 @@ def resolve_track(raw_query):
         CACHE[q] = audius_match
         return audius_match
 
+    # 4. Official studio 30s preview fallback
     if itunes_match:
         cover = itunes_match["cover"] or fallback_cover
         result = {
@@ -330,6 +408,8 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
             try:
                 info = resolve_track(q)
                 headers = {"User-Agent": UA}
+                for k, v in (info.get("headers") or {}).items():
+                    headers[k] = v
                 req_range = self.headers.get("Range")
                 if req_range:
                     headers["Range"] = req_range
