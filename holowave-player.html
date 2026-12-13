@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HoloWave</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background-color: #1f1f23;
+      color: #e6e6e6;
+      font-family: Arial, Helvetica, sans-serif;
+      text-align: center;
+      padding: 20px 12px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 360px;
+      margin: 0 auto;
+    }
+
+    .header {
+      color: #62d4e3;
+      font-size: 20px;
+      font-weight: normal;
+      letter-spacing: 0.5px;
+      padding-bottom: 8px;
+      border-bottom: 2px solid #48b8c7;
+      margin-bottom: 18px;
+    }
+
+    .cover-wrap {
+      width: 220px;
+      height: 220px;
+      margin: 0 auto 14px auto;
+      background-color: #2b2b30;
+      border: 1px solid #44444c;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .cover-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .title-bar {
+      background-color: #3d3d43;
+      border: 1px solid #4f4f57;
+      color: #ffffff;
+      font-size: 13px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .url-row {
+      display: -webkit-flex;
+      display: flex;
+      margin-bottom: 10px;
+    }
+
+    .url-input {
+      -webkit-flex: 1;
+      flex: 1;
+      min-width: 0;
+      background-color: #2b2b30;
+      border: 1px solid #8a8a93;
+      color: #ffffff;
+      font-size: 12px;
+      padding: 8px;
+      outline: none;
+      margin-right: 6px;
+    }
+
+    .url-input:focus {
+      border-color: #62d4e3;
+    }
+
+    .load-btn {
+      width: 44px;
+      background-color: #79c9d4;
+      border: 1px solid #5bb2be;
+      color: #1c282b;
+      font-size: 13px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+
+    .load-btn:active {
+      background-color: #5bb2be;
+    }
+
+    .holo-controls {
+      display: -webkit-flex;
+      display: flex;
+      -webkit-align-items: center;
+      align-items: center;
+      background-color: #35353b;
+      border: 1px solid #52525b;
+      padding: 6px 8px;
+    }
+
+    .ctrl-btn {
+      background-color: #46464e;
+      color: #62d4e3;
+      border: 1px solid #63636e;
+      font-size: 11px;
+      padding: 5px 8px;
+      cursor: pointer;
+      margin-right: 5px;
+      line-height: 1;
+    }
+
+    .ctrl-btn:active {
+      background-color: #2c2c32;
+    }
+
+    .ctrl-btn:disabled {
+      color: #66666e;
+      border-color: #44444a;
+      cursor: default;
+    }
+
+    .seek-bar {
+      -webkit-flex: 1;
+      flex: 1;
+      min-width: 0;
+      margin: 0 8px 0 3px;
+      -webkit-appearance: none;
+      appearance: none;
+      height: 4px;
+      background: #686873;
+      outline: none;
+      cursor: pointer;
+    }
+
+    .seek-bar::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 12px;
+      height: 12px;
+      background: #62d4e3;
+      border: 1px solid #222;
+      cursor: pointer;
+    }
+
+    .time-display {
+      color: #dcdce0;
+      font-family: monospace;
+      font-size: 12px;
+      min-width: 36px;
+      text-align: right;
+    }
+
+    .status-text {
+      color: #9a9aa3;
+      font-size: 11px;
+      margin-top: 8px;
+      min-height: 15px;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="container">
+    <div class="header">HoloWave</div>
+
+    <div class="cover-wrap">
+      <img id="cover-img" alt="Album Cover" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'><rect width='220' height='220' fill='%232b2b30'/><circle cx='110' cy='110' r='54' fill='none' stroke='%2348b8c7' stroke-width='3'/><circle cx='110' cy='110' r='16' fill='%2348b8c7'/><text x='110' y='192' font-family='Arial' font-size='13' fill='%237a8b8e' text-anchor='middle'>HOLOWAVE</text></svg>">
+    </div>
+
+    <div id="track-title" class="title-bar">Paste an Internet Archive or MP3 URL</div>
+
+    <div class="url-row">
+      <input type="text" id="url-input" class="url-input" placeholder="https://archive.org/details/...">
+      <button id="load-btn" class="load-btn" title="Load URL">&#9654;</button>
+    </div>
+
+    <audio id="player" preload="metadata"></audio>
+
+    <div class="holo-controls">
+      <button id="prev-btn" class="ctrl-btn" title="Previous Track" disabled>&#9650;</button>
+      <button id="play-btn" class="ctrl-btn" title="Play / Pause">&#9654;</button>
+      <button id="next-btn" class="ctrl-btn" title="Next Track" disabled>&#9660;</button>
+      <input type="range" id="seek-bar" class="seek-bar" value="0" min="0" max="100" step="1">
+      <span id="time-display" class="time-display">0:00</span>
+    </div>
+
+    <div id="status-text" class="status-text"></div>
+  </div>
+
+  <script>
+    var audio = document.getElementById('player');
+    var urlInput = document.getElementById('url-input');
+    var loadBtn = document.getElementById('load-btn');
+    var prevBtn = document.getElementById('prev-btn');
+    var playBtn = document.getElementById('play-btn');
+    var nextBtn = document.getElementById('next-btn');
+    var seekBar = document.getElementById('seek-bar');
+    var timeDisplay = document.getElementById('time-display');
+    var trackTitle = document.getElementById('track-title');
+    var coverImg = document.getElementById('cover-img');
+    var statusText = document.getElementById('status-text');
+
+    var defaultCover = coverImg.src;
+    var playlist = [];
+    var currentIndex = 0;
+
+    function setStatus(msg) {
+      statusText.textContent = msg || '';
+    }
+
+    function updateNavButtons() {
+      prevBtn.disabled = (playlist.length <= 1 || currentIndex <= 0);
+      nextBtn.disabled = (playlist.length <= 1 || currentIndex >= playlist.length - 1);
+    }
+
+    function cleanFileName(name) {
+      var decoded = name;
+      try {
+        decoded = decodeURIComponent(name);
+      } catch (e) {}
+      var slashIdx = decoded.lastIndexOf('/');
+      if (slashIdx !== -1) {
+        decoded = decoded.substring(slashIdx + 1);
+      }
+      var dotIdx = decoded.lastIndexOf('.');
+      if (dotIdx !== -1) {
+        decoded = decoded.substring(0, dotIdx);
+      }
+      return decoded.replace(/_/g, ' ');
+    }
+
+    function loadTrack(index, autoPlay) {
+      if (index < 0 || index >= playlist.length) {
+        return;
+      }
+      currentIndex = index;
+      var track = playlist[currentIndex];
+      audio.src = track.url;
+      seekBar.value = 0;
+      timeDisplay.textContent = '0:00';
+
+      if (playlist.length > 1) {
+        trackTitle.textContent = '(' + (currentIndex + 1) + '/' + playlist.length + ') ' + track.title;
+      } else {
+        trackTitle.textContent = track.title;
+      }
+
+      updateNavButtons();
+
+      if (autoPlay) {
+        audio.play();
+        playBtn.innerHTML = '&#10074;&#10074;';
+      } else {
+        playBtn.innerHTML = '&#9654;';
+      }
+    }
+
+    function extractArchiveIdentifier(url) {
+      var match = url.match(/archive\.org\/(?:details|download|metadata)\/([^\/?#]+)/i);
+      return match ? match[1] : null;
+    }
+
+    function isAudioFile(filename) {
+      return /\.(mp3|ogg|wav|m4a|flac|aac)$/i.test(filename);
+    }
+
+    function isImageFile(filename) {
+      return /\.(jpg|jpeg|png|gif|webp)$/i.test(filename) && filename.indexOf('_thumb') === -1;
+    }
+
+    function fetchArchiveItem(identifier, targetFile) {
+      setStatus('Loading Internet Archive queue...');
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', 'https://archive.org/metadata/' + encodeURIComponent(identifier), true);
+
+      xhr.onreadystatechange = function() {
+        if (xhr.readyState === 4) {
+          if (xhr.status === 200) {
+            try {
+              var data = JSON.parse(xhr.responseText);
+              var files = data.files || [];
+              var meta = data.metadata || {};
+              var itemCreator = meta.creator ? (Array.isArray(meta.creator) ? meta.creator[0] : meta.creator) : '';
+              var tracks = [];
+              var foundCover = '';
+
+              for (var i = 0; i < files.length; i++) {
+                var f = files[i];
+                if (!f.name) continue;
+
+                if (!foundCover && isImageFile(f.name)) {
+                  foundCover = 'https://archive.org/download/' + identifier + '/' + encodeURIComponent(f.name).replace(/%2F/g, '/');
+                }
+
+                if (isAudioFile(f.name)) {
+                  if (f.source && f.source === 'derivative' && f.format && f.format.indexOf('64Kbps') !== -1) {
+                    continue;
+                  }
+                  var displayTitle = f.title || cleanFileName(f.name);
+                  if (itemCreator && displayTitle.toLowerCase().indexOf(itemCreator.toLowerCase()) === -1) {
+                    displayTitle = itemCreator + ' - ' + displayTitle;
+                  }
+                  tracks.push({
+                    name: f.name,
+                    title: displayTitle,
+                    url: 'https://archive.org/download/' + identifier + '/' + encodeURIComponent(f.name).replace(/%2F/g, '/')
+                  });
+                }
+              }
+
+              if (foundCover) {
+                coverImg.src = foundCover;
+              } else {
+                coverImg.src = 'https://archive.org/services/img/' + encodeURIComponent(identifier);
+              }
+
+              if (tracks.length === 0) {
+                setStatus('No playable audio files found in this item.');
+                return;
+              }
+
+              playlist = tracks;
+              var startIdx = 0;
+              if (targetFile) {
+                for (var j = 0; j < playlist.length; j++) {
+                  if (playlist[j].name === targetFile || decodeURIComponent(targetFile) === playlist[j].name) {
+                    startIdx = j;
+                    break;
+                  }
+                }
+              }
+
+              setStatus('Loaded ' + playlist.length + ' track' + (playlist.length > 1 ? 's' : '') + '.');
+              loadTrack(startIdx, true);
+            } catch (err) {
+              setStatus('Error reading Archive metadata.');
+            }
+          } else {
+            setStatus('Could not load Archive item (HTTP ' + xhr.status + ').');
+          }
+        }
+      };
+
+      xhr.send();
+    }
+
+    function handleLoadUrl() {
+      var rawUrl = urlInput.value.replace(/^\s+|\s+$/g, '');
+      if (!rawUrl) {
+        return;
+      }
+
+      var archiveId = extractArchiveIdentifier(rawUrl);
+      if (archiveId) {
+        var fileMatch = rawUrl.match(/archive\.org\/download\/[^\/?#]+\/([^?#]+)/i);
+        var specificFile = fileMatch ? fileMatch[1] : null;
+        fetchArchiveItem(archiveId, specificFile);
+      } else {
+        coverImg.src = defaultCover;
+        playlist = [{
+          title: cleanFileName(rawUrl),
+          url: rawUrl
+        }];
+        setStatus('Playing direct audio URL.');
+        loadTrack(0, true);
+      }
+    }
+
+    loadBtn.onclick = handleLoadUrl;
+
+    urlInput.onkeypress = function(e) {
+      e = e || window.event;
+      if ((e.keyCode || e.which) === 13) {
+        handleLoadUrl();
+      }
+    };
+
+    playBtn.onclick = function() {
+      if (!audio.src) {
+        handleLoadUrl();
+        return;
+      }
+      if (audio.paused) {
+        audio.play();
+        playBtn.innerHTML = '&#10074;&#10074;';
+      } else {
+        audio.pause();
+        playBtn.innerHTML = '&#9654;';
+      }
+    };
+
+    prevBtn.onclick = function() {
+      loadTrack(currentIndex - 1, true);
+    };
+
+    nextBtn.onclick = function() {
+      loadTrack(currentIndex + 1, true);
+    };
+
+    audio.ontimeupdate = function() {
+      if (audio.duration && !isNaN(audio.duration)) {
+        seekBar.value = Math.floor((audio.currentTime / audio.duration) * 100);
+        var mins = Math.floor(audio.currentTime / 60);
+        var secs = Math.floor(audio.currentTime % 60);
+        timeDisplay.textContent = mins + ':' + (secs < 10 ? '0' : '') + secs;
+      }
+    };
+
+    function seekAudio() {
+      if (audio.duration && !isNaN(audio.duration)) {
+        audio.currentTime = (seekBar.value / 100) * audio.duration;
+      }
+    }
+
+    seekBar.onchange = seekAudio;
+    seekBar.oninput = seekAudio;
+
+    audio.onended = function() {
+      if (currentIndex + 1 < playlist.length) {
+        loadTrack(currentIndex + 1, true);
+      } else {
+        playBtn.innerHTML = '&#9654;';
+      }
+    };
+
+    audio.onerror = function() {
+      setStatus('Error playing track. Trying next if available...');
+      if (currentIndex + 1 < playlist.length) {
+        loadTrack(currentIndex + 1, true);
+      }
+    };
+  </script>
+
+</body>
+</html>
