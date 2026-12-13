@@ -1,3 +1,4 @@
+import base64
 import http.server
 import json
 import os
@@ -10,6 +11,14 @@ PORT = int(os.environ.get("PORT", "10000"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UA = "Mozilla/5.0 (compatible; HoloWave/1.0)"
 CACHE = {}
+
+# Self-hosted hifi-api configuration (set via Render Environment Variables):
+#   HIFI_API_URL   -> e.g. "https://your-hifi-api.example.com" (no trailing slash)
+#   HIFI_API_TOKEN -> optional Bearer token if your proxy requires auth
+#   HIFI_QUALITY   -> defaults to "HIGH" (320 kbps AAC); also accepts "LOSSLESS" or "LOW"
+HIFI_API_URL = os.environ.get("HIFI_API_URL", "").strip().rstrip("/")
+HIFI_API_TOKEN = os.environ.get("HIFI_API_TOKEN", "").strip()
+HIFI_QUALITY = os.environ.get("HIFI_QUALITY", "HIGH").strip().upper()
 
 # Optional direct full-length MP3/M4A overrides (lowercase keyword -> details).
 CUSTOM_TRACKS = {
@@ -28,6 +37,13 @@ def http_get_json(url, timeout=20, extra_headers=None):
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def hifi_headers():
+    headers = {"User-Agent": UA}
+    if HIFI_API_TOKEN:
+        headers["Authorization"] = "Bearer " + HIFI_API_TOKEN
+    return headers
 
 
 def is_url(value):
@@ -59,91 +75,129 @@ def lookup_youtube_oembed(url):
     return search_term, raw_title, author, (data.get("thumbnail_url") or "")
 
 
-def pick_archive_audio_file(files, query):
-    q_words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2]
-    candidates = []
-    for entry in files or []:
-        name = (entry.get("name") or "").strip()
-        if not name:
-            continue
-        lower = name.lower()
-        fmt = (entry.get("format") or "").lower()
-        if lower.endswith(".mp3") or "mp3" in fmt:
-            score = 30
-        elif lower.endswith((".m4a", ".ogg")):
-            score = 15
+def tidal_cover_url(cover_id, size="320x320"):
+    if not cover_id:
+        return ""
+    if is_url(str(cover_id)):
+        return str(cover_id)
+    slug = str(cover_id).strip().replace("-", "/")
+    return "https://resources.tidal.com/images/" + slug + "/" + size + ".jpg"
+
+
+def unwrap_data(payload):
+    if isinstance(payload, dict) and isinstance(payload.get("data"), (dict, list)):
+        return payload["data"]
+    return payload
+
+
+def extract_search_items(payload):
+    body = unwrap_data(payload)
+    if isinstance(body, list):
+        return body
+    if isinstance(body, dict):
+        if isinstance(body.get("items"), list):
+            return body["items"]
+        if isinstance(body.get("tracks"), dict) and isinstance(body["tracks"].get("items"), list):
+            return body["tracks"]["items"]
+        if isinstance(body.get("tracks"), list):
+            return body["tracks"]
+    return []
+
+
+def extract_stream_url(track_payload):
+    body = unwrap_data(track_payload)
+    if isinstance(body, list):
+        for entry in body:
+            if isinstance(entry, dict) and entry.get("OriginalTrackUrl"):
+                return entry["OriginalTrackUrl"]
+        for entry in body:
+            if isinstance(entry, dict) and entry.get("manifest"):
+                decoded = decode_tidal_manifest(entry["manifest"])
+                if decoded:
+                    return decoded
+        return ""
+    if isinstance(body, dict):
+        if body.get("OriginalTrackUrl"):
+            return body["OriginalTrackUrl"]
+        if body.get("streamUrl"):
+            return body["streamUrl"]
+        if body.get("url"):
+            return body["url"]
+        if body.get("manifest"):
+            return decode_tidal_manifest(body["manifest"])
+    return ""
+
+
+def decode_tidal_manifest(manifest_b64):
+    try:
+        raw = base64.b64decode(manifest_b64).decode("utf-8", errors="ignore").strip()
+        if raw.startswith("{"):
+            parsed = json.loads(raw)
+            urls = parsed.get("urls") or []
+            if urls:
+                return urls[0]
+        match = re.search(r"https?://[^\s<>"]+", raw)
+        if match:
+            return match.group(0)
+    except Exception as exc:
+        print("MANIFEST DECODE SKIP:", exc, flush=True)
+    return ""
+
+
+def search_hifi_api(query):
+    if not HIFI_API_URL:
+        raise RuntimeError("Set HIFI_API_URL in Render Environment Variables first")
+
+    search_url = (
+        HIFI_API_URL
+        + "/search/?s="
+        + urllib.parse.quote(query)
+    )
+    search_data = http_get_json(search_url, timeout=20, extra_headers=hifi_headers())
+    items = extract_search_items(search_data)
+    if not items:
+        return None
+
+    item = items[0]
+    track_id = item.get("id")
+    if not track_id:
+        return None
+
+    title = (item.get("title") or query).strip()
+    artist = ""
+    if isinstance(item.get("artist"), dict):
+        artist = (item["artist"].get("name") or "").strip()
+    elif isinstance(item.get("artists"), list) and item["artists"]:
+        first_artist = item["artists"][0]
+        if isinstance(first_artist, dict):
+            artist = (first_artist.get("name") or "").strip()
         else:
-            continue
-        if "64kbps" in lower:
-            score -= 5
-        title_text = (entry.get("title") or "").lower()
-        haystack = lower + " " + title_text
-        for word in q_words:
-            if word in haystack:
-                score += 10
-        candidates.append((score, name, entry.get("title") or ""))
-    if not candidates:
-        return "", ""
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1], candidates[0][2]
+            artist = str(first_artist).strip()
 
+    cover_id = ""
+    if isinstance(item.get("album"), dict):
+        cover_id = item["album"].get("cover") or ""
+    if not cover_id:
+        cover_id = item.get("cover") or ""
 
-def search_internet_archive(query):
-    lucene = "(" + query + ") AND mediatype:(audio OR etree)"
-    params = urllib.parse.urlencode([
-        ("q", lucene),
-        ("fl[]", "identifier"),
-        ("fl[]", "title"),
-        ("fl[]", "creator"),
-        ("sort[]", "downloads desc"),
-        ("rows", "5"),
-        ("page", "1"),
-        ("output", "json"),
-    ])
-    search_url = "https://archive.org/advancedsearch.php?" + params
-    data = http_get_json(search_url, timeout=20)
-    docs = ((data.get("response") or {}).get("docs")) or []
-    for doc in docs:
-        identifier = (doc.get("identifier") or "").strip()
-        if not identifier:
-            continue
-        meta = http_get_json(
-            "https://archive.org/metadata/" + urllib.parse.quote(identifier, safe=""),
-            timeout=20,
-        )
-        filename, track_title = pick_archive_audio_file(meta.get("files"), query)
-        if not filename:
-            continue
-        md = meta.get("metadata") or {}
-        creator = md.get("creator") or doc.get("creator") or ""
-        if isinstance(creator, list):
-            creator = creator[0] if creator else ""
-        item_title = md.get("title") or doc.get("title") or identifier
-        if isinstance(item_title, list):
-            item_title = item_title[0] if item_title else identifier
-        chosen_title = str(track_title or item_title).strip()
-        creator = str(creator).strip()
-        display = (
-            (creator + " - " + chosen_title)
-            if creator and creator.lower() not in chosen_title.lower()
-            else chosen_title
-        )
-        audio_url = (
-            "https://archive.org/download/"
-            + urllib.parse.quote(identifier, safe="")
-            + "/"
-            + urllib.parse.quote(filename, safe="/")
-        )
-        cover_url = (
-            "https://archive.org/services/img/"
-            + urllib.parse.quote(identifier, safe="")
-        )
-        return {
-            "title": display,
-            "cover": cover_url,
-            "audio": audio_url,
-        }
-    return None
+    track_url = (
+        HIFI_API_URL
+        + "/track/?id="
+        + urllib.parse.quote(str(track_id))
+        + "&quality="
+        + urllib.parse.quote(HIFI_QUALITY)
+    )
+    track_data = http_get_json(track_url, timeout=20, extra_headers=hifi_headers())
+    stream_url = extract_stream_url(track_data)
+    if not stream_url:
+        raise RuntimeError("hifi-api returned no direct stream URL for track " + str(track_id))
+
+    display = (artist + " - " + title) if artist and artist.lower() not in title.lower() else title
+    return {
+        "title": display,
+        "cover": tidal_cover_url(cover_id, size="320x320"),
+        "audio": stream_url,
+    }
 
 
 def match_custom_track(text):
@@ -190,13 +244,11 @@ def resolve_track(raw_query):
         CACHE[q] = result
         return result
 
-    match = search_internet_archive(search_term)
+    match = search_hifi_api(search_term)
     if not match and fallback_title:
-        match = search_internet_archive(fallback_title.replace(" - Topic", ""))
+        match = search_hifi_api(fallback_title.replace(" - Topic", ""))
     if not match:
-        raise RuntimeError(
-            "No Internet Archive audio match for: " + (fallback_title or search_term)
-        )
+        raise RuntimeError("No hifi-api match found for: " + (fallback_title or search_term))
 
     if not match.get("cover") and fallback_cover:
         match["cover"] = fallback_cover
@@ -307,7 +359,7 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
                     else:
                         raise
                 with resp:
-                    ctype = resp.headers.get("Content-Type", "audio/mpeg")
+                    ctype = resp.headers.get("Content-Type", "audio/mp4")
                     self.send_response(status_code)
                     self.send_header("Content-Type", ctype)
                     self.send_header("Accept-Ranges", "bytes")
@@ -335,6 +387,14 @@ class HoloWaveHandler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print("HoloWave listening on port", PORT, "source: internet-archive", flush=True)
+    print(
+        "HoloWave listening on port",
+        PORT,
+        "hifi_configured:",
+        bool(HIFI_API_URL),
+        "quality:",
+        HIFI_QUALITY,
+        flush=True,
+    )
     server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), HoloWaveHandler)
     server.serve_forever()
